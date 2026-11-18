@@ -30,7 +30,6 @@ u32 Verify_addr      = FLASH_Base;
 u8  Fast_Program_Buf[128];
 u16 CodeLen          = 0;
 u8  End_Flag         = 0;
-u8  Sync_Head1_Received = 0;
 u8  EP2_Rx_Buffer[USBD_DATA_SIZE + 4];
 #define isp_cmd_t ((isp_cmd *)EP2_Rx_Buffer)
 
@@ -58,14 +57,10 @@ static void Session_Reset(void)
  */
 void USART1_CFG(void)
 {
-    GPIOD->CFGLR = 0X48B44444;
-    GPIOD->BCR   = (((uint32_t)0x01) << 6);
-    USART1->CTLR2 |= USART_StopBits_1;
-
-    USART1->CTLR1 = 0X200C;
-    USART1->CTLR3 |= USART_HardwareFlowControl_None;
-    USART1->BRR    = 0X34;
-    USART1->CTLR1 |= ((uint16_t)0x2000);
+    GPIOD->BSHR  = 1UL << 6; /* RX idle high, including when unplugged. */
+    GPIOD->CFGLR = 0x48B44444;
+    USART1->BRR = 0x34;
+    USART1->CTLR1 = USART_CTLR1_UE | USART_CTLR1_TE | USART_CTLR1_RE;
 }
 
 /*********************************************************************
@@ -172,7 +167,7 @@ u8 RecData_Deal(void)
               | ((u32)isp_cmd_t->UART.data[3] << 24);
             /* Read-only window: the whole user flash (incl. WL_FLASH),
              * 64-B aligned window — data replaces the request payload. */
-            if ((a < FLASH_Base) || (a + FLASH_PAGE_SIZE > FLASH_USER_END))
+            if ((a < FLASH_Base) || (a > FLASH_USER_END - FLASH_PAGE_SIZE))
             {
                 s = ERR_RANGE;
                 break;
@@ -250,75 +245,55 @@ void UART1_SendData(u8 data)
     USART_SendData(USART1, data);
 }
 
-/*********************************************************************
- * @fn      Uart1_Rx
- *
- * @brief   Uart1 receive one byte
- *
- * @return  received byte
- */
-u8 Uart1_Rx(void)
+/** @brief Receive a byte, or -1 on timeout. One deadline covers the whole frame. */
+static int16_t Uart1_Rx(u32 start)
 {
-    while ((USART1->STATR & USART_FLAG_RXNE) == RESET)
-        ;
-    return (uint16_t)(USART1->DATAR & (uint16_t)0x01FF);
+    while (!(USART1->STATR & USART_FLAG_RXNE))
+    {
+        if ((u32)(SysTick->CNT - start) >= 30000UL) /* 10 ms at 3 MHz */
+            return -1;
+    }
+    return USART1->DATAR & 0xFF;
 }
 
-/*********************************************************************
- * @fn      UART_Rx_Deal
- *
- * @brief   UART Rx data deal
- *
- * @return  none
+/** @brief Receive and handle one frame. In the startup window accept only READ.
+ * @return 1 after a successful READ response, otherwise 0.
  */
-void UART_Rx_Deal(void)
+u8 UART_Rx_Deal(u8 probe_only)
 {
-    u8  i, s;
-    u16 Data_add = 0;
+    u32 start = SysTick->CNT;
+    u8 i, s;
 
-    if (Sync_Head1_Received)
-    {
-        Sync_Head1_Received = 0;
-    }
-    else if (Uart1_Rx() != Uart_Sync_Head1)
-    {
-        return;
-    }
-    if (Uart1_Rx() != Uart_Sync_Head2) return;
+    if (Uart1_Rx(start) != Uart_Sync_Head1 || Uart1_Rx(start) != Uart_Sync_Head2)
+        return 0;
+    int16_t cmd = Uart1_Rx(start);
+    int16_t len = Uart1_Rx(start);
+    if (len < 0 || len > USBD_DATA_SIZE || cmd < 0 ||
+        (cmd == CMD_IAP_READ && len != 4) ||
+        (probe_only && cmd != CMD_IAP_READ))
+        return 0;
 
-    isp_cmd_t->UART.Cmd = Uart1_Rx();
-    Data_add += isp_cmd_t->UART.Cmd;
-    isp_cmd_t->UART.Len = Uart1_Rx();
-    Data_add += isp_cmd_t->UART.Len;
+    isp_cmd_t->UART.Cmd = (u8)cmd;
+    isp_cmd_t->UART.Len = (u8)len;
+    u16 checksum = (u16)(cmd + len);
 
-    /* ERASE and VERIFY carry a 4-byte address placeholder after Len. */
-    if (isp_cmd_t->UART.Cmd == CMD_IAP_ERASE ||
-        isp_cmd_t->UART.Cmd == CMD_IAP_VERIFY)
+    /* ERASE and VERIFY have a checksummed address stub before the payload. */
+    u8 stub = (cmd == CMD_IAP_ERASE || cmd == CMD_IAP_VERIFY) ? 4 : 0;
+    for (i = 0; i < stub + len; ++i)
     {
-        isp_cmd_t->other.buf[2] = Uart1_Rx();
-        Data_add += isp_cmd_t->other.buf[2];
-        isp_cmd_t->other.buf[3] = Uart1_Rx();
-        Data_add += isp_cmd_t->other.buf[3];
-        isp_cmd_t->other.buf[4] = Uart1_Rx();
-        Data_add += isp_cmd_t->other.buf[4];
-        isp_cmd_t->other.buf[5] = Uart1_Rx();
-        Data_add += isp_cmd_t->other.buf[5];
+        int16_t byte = Uart1_Rx(start);
+        if (byte < 0)
+            return 0;
+        if (i >= stub)
+            isp_cmd_t->UART.data[i - stub] = (u8)byte;
+        checksum += (u8)byte;
     }
 
-    /* Payload: PROM/VERIFY = 64 B, READ = 4 B (addr, u32 LE). */
-    if (isp_cmd_t->UART.Len > 0)
-    {
-        for (i = 0; i < isp_cmd_t->UART.Len; i++)
-        {
-            isp_cmd_t->UART.data[i] = Uart1_Rx();
-            Data_add += isp_cmd_t->UART.data[i];
-        }
-    }
-
-    if (Uart1_Rx() != (uint8_t)(Data_add & 0xFF)) return;
-    if (Uart1_Rx() != (uint8_t)(Data_add >> 8))   return;
-    if (Uart1_Rx() != Uart_Sync_Head2)             return;
-    if (Uart1_Rx() != Uart_Sync_Head1)             return;
+    if (Uart1_Rx(start) != (u8)checksum ||
+        Uart1_Rx(start) != (u8)(checksum >> 8) ||
+        Uart1_Rx(start) != Uart_Sync_Head2 ||
+        Uart1_Rx(start) != Uart_Sync_Head1)
+        return 0;
 
     s = RecData_Deal();
 
@@ -340,8 +315,11 @@ void UART_Rx_Deal(void)
         UART1_SendData((u8)(ck >> 8));
         UART1_SendData(Uart_Sync_Head2);
         UART1_SendData(Uart_Sync_Head1);
-        return;
+        return 1;
     }
+
+    if (probe_only)
+        return 0;
 
     /* Base response: AA 55 00 ST 55 AA (byte[2] is a constant 0x00, ST is
      * the status code 0x00..0x03). END replies ACK too, then resets. */
@@ -351,4 +329,5 @@ void UART_Rx_Deal(void)
     UART1_SendData(s);
     UART1_SendData(Uart_Sync_Head2);
     UART1_SendData(Uart_Sync_Head1);
+    return 0;
 }

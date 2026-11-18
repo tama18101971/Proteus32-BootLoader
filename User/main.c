@@ -18,7 +18,7 @@
  * (0x08003F00..0x08003FFF) is never written or erased.
  *
  * Boot mode: PC3 held low (button pressed to GND) enters IAP immediately;
- * otherwise wait up to 150 ms for the host's 0xAA sync byte before starting
+ * otherwise wait up to 150 ms for a valid host READ probe before starting
  * the application. The old COMMAND mode and CMD_JUMP_IAP are removed.
  *
  * UART protocol packet format:
@@ -60,27 +60,14 @@ void IAP_2_APP(void)
     NVIC_SystemReset();
 }
 
-static u8 Wait_Host_Sync(void)
+/** @brief Wait up to 150 ms for a valid, non-destructive READ probe. */
+static u8 Wait_Host_Probe(void)
 {
-    SysTick->CTLR = 0;
-    SysTick->CNT  = 0;
-    SysTick->CTLR = 1; /* STE = 1, HCLK/8 = 3 MHz */
-
-    while (SysTick->CNT < 450000UL)
+    while (SysTick->CNT < 450000UL) /* 24 MHz / 8 */
     {
-        if (USART1->STATR & USART_FLAG_RXNE)
-        {
-            u8 received = (u8)(USART1->DATAR & 0xFF);
-            if (received == Uart_Sync_Head1)
-            {
-                SysTick->CTLR = 0;
-                Sync_Head1_Received = 1;
-                return 1;
-            }
-        }
+        if ((USART1->STATR & USART_FLAG_RXNE) && UART_Rx_Deal(1))
+            return 1;
     }
-
-    SysTick->CTLR = 0;
     return 0;
 }
 
@@ -90,7 +77,7 @@ static u8 Wait_Host_Sync(void)
  * @brief   Bootloader entry point.
  *          1. Enables clocks for GPIOD (USART1 TX/RX), USART1, GPIOC.
  *          2. Configures USART1 for 460800 baud.
- *          3. PC3 low enters IAP immediately; otherwise a host sync byte
+ *          3. PC3 low enters IAP immediately; otherwise a valid READ probe
  *             received within 150 ms enters IAP, and timeout starts the app.
  *          4. When END (0x83) is received: drain the UART for >=100 ms
  *             and reset into the application.
@@ -112,8 +99,11 @@ int main(void)
     /* Configure USART1: 460800 baud, 8N1, no flow control */
     USART1_CFG();
 
+    SysTick->CNT = 0;
+    SysTick->CTLR = 1; /* Free-running 3 MHz counter for UART deadlines. */
+
     /* The hardware button remains the priority manual entry path. */
-    if (PC3_Check() != 0 && Wait_Host_Sync() == 0)
+    if (PC3_Check() != 0 && Wait_Host_Probe() == 0)
     {
         IAP_2_APP();
         while (1);
@@ -155,7 +145,7 @@ int main(void)
                 GPIOC->BSHR = (uint32_t)0x0010;  /* green on */
                 led4_on     = 1;
             }
-            UART_Rx_Deal();
+            UART_Rx_Deal(0);
         }
 
         /* Blink source: loop iteration count. Measured on hardware:
