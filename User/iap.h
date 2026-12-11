@@ -3,13 +3,14 @@
  * Author             : WCH / Proteus32
  * Version            : V2.0.0
  * Date               : 2026/09/05
- * Description        : IAP — UART protocol v2, WL_FLASH-safe.
+ * Description        : IAP — UART protocol v2 with progress query, WL_FLASH-safe.
  *
  * Protocol v2 changes (TZ BOOTLOADER_TZ.md v1.0):
  *   - ERASE erases 252 pages of the app area [0x08000000, 0x08003F00) only;
  *   - END performs no flash operations (no 0x5AA55AA5 magic anymore);
  *   - PROM/VERIFY are guarded against any access beyond the app area;
  *   - READ (0x84) replaces the old JUMP command and returns 64 data bytes.
+ *   - GET_PROGRESS (0x85) reports the erase session and completed PROM/VERIFY pages.
  *******************************************************************************
  * Copyright (c) 2021 Nanjing Qinheng Microelectronics Co., Ltd.
  * Attention: This software (modified or not) and binary are used for
@@ -40,6 +41,7 @@
 #define CMD_IAP_VERIFY    0x82
 #define CMD_IAP_END       0x83
 #define CMD_IAP_READ      0x84
+#define CMD_IAP_PROGRESS  0x85
 
 /* Response status codes (ST byte of the AA 55 00 ST 55 AA frame) */
 #define ERR_SUCCESS       0x00
@@ -48,27 +50,11 @@
 #define ERR_VERIFY        0x03
 /* Internal marker: READ completed OK — the caller replies with a data frame */
 #define ERR_Read_Ok       0x10
-
-typedef union __attribute__((aligned(4))) _ISP_CMD
-{
-    struct
-    {
-        u8 Cmd;
-        u8 Len;
-        u8 data[64];
-    } UART;
-
-    struct
-    {
-        u8 buf[64 + 2];
-    } other;
-} isp_cmd;
+#define ERR_Progress_Ok   0x11
 
 typedef void (*iapfun)(void);
 
-extern u8 EP2_Rx_Buffer[USBD_DATA_SIZE + 4];
-
-u8   RecData_Deal(void);
+u8   RecData_Deal(u8 cmd);
 u8   PC3_Check(void);
 void USART1_CFG(void);
 u8   UART_Rx_Deal(u8 probe_only);

@@ -25,13 +25,15 @@
 
 /******************************************************************************/
 
-u32 Program_addr     = FLASH_Base;
-u32 Verify_addr      = FLASH_Base;
-u8  Fast_Program_Buf[128];
-u16 CodeLen          = 0;
+u32 Session_Id       = 0;
+u8  Prom_Page_Count  = 0;
+u8  Verify_Page_Count = 0;
+static union __attribute__((aligned(4)))
+{
+    u8 bytes[FLASH_PAGE_SIZE + 4];
+    u32 words[17];
+} Rx;
 u8  End_Flag         = 0;
-u8  EP2_Rx_Buffer[USBD_DATA_SIZE + 4];
-#define isp_cmd_t ((isp_cmd *)EP2_Rx_Buffer)
 
 /*********************************************************************
  * @fn      Session_Reset
@@ -43,9 +45,8 @@ u8  EP2_Rx_Buffer[USBD_DATA_SIZE + 4];
  */
 static void Session_Reset(void)
 {
-    Program_addr     = FLASH_Base;
-    Verify_addr      = FLASH_Base;
-    CodeLen          = 0;
+    Prom_Page_Count  = 0;
+    Verify_Page_Count = 0;
 }
 
 /*********************************************************************
@@ -74,16 +75,14 @@ void USART1_CFG(void)
  *          ERR_VERIFY - verify mismatch
  *          ERR_Read_Ok - READ completed (data in isp_cmd_t->UART.data)
  */
-u8 RecData_Deal(void)
+u8 RecData_Deal(u8 cmd)
 {
     u8  i, s;
-    u8  Lenth;
     u32 a;
 
-    Lenth = isp_cmd_t->UART.Len;
     s     = ERR_SUCCESS;
 
-    switch (isp_cmd_t->UART.Cmd)
+    switch (cmd)
     {
         case CMD_IAP_ERASE:
             /* Page erase the app area [FLASH_Base, FLASH_APP_END) only.
@@ -96,48 +95,33 @@ u8 RecData_Deal(void)
             FLASH_Lock_Fast();
             /* Reset session state (P5 of the TZ) */
             Session_Reset();
+            Session_Id = Rx.words[0];
             break;
 
         case CMD_IAP_PROM:
             /* Guard: refuse the whole block BEFORE any write. The 252nd page
              * ends exactly at FLASH_APP_END; nothing beyond may be touched. */
-            if (Program_addr + FLASH_PAGE_SIZE > FLASH_APP_END)
+            if (Prom_Page_Count >= (FLASH_APP_END - FLASH_Base) / FLASH_PAGE_SIZE)
             {
                 s = ERR_RANGE;
                 break;
             }
-            for (i = 0; i < Lenth; i++)
-            {
-                Fast_Program_Buf[CodeLen + i] = isp_cmd_t->UART.data[i];
-            }
-            CodeLen += Lenth;
-            if (CodeLen >= 64)
-            {
-                /* Re-enter fast program mode for this block: ERASE locks it
-                 * afterwards (TZ 3.5.2), and a locked flash silently skips
-                 * programming (VERIFY then fails at block 0). Unlock is
-                 * idempotent, so this is safe across the whole session. */
-                FLASH_Unlock_Fast();
-                CH32_IAP_Program(Program_addr, (u32 *)Fast_Program_Buf);
-                CodeLen -= 64;
-                for (i = 0; i < CodeLen; i++)
-                {
-                    Fast_Program_Buf[i] = Fast_Program_Buf[64 + i];
-                }
-                Program_addr += 0x40;
-            }
+            /* PROM accepts exactly one complete 64-byte page per command. */
+            FLASH_Unlock_Fast();
+            CH32_IAP_Program(FLASH_Base + ((u32)Prom_Page_Count << 6), Rx.words);
+            ++Prom_Page_Count;
             break;
 
         case CMD_IAP_VERIFY:
             /* Guard: never verify outside the app area. */
-            if (Verify_addr + FLASH_PAGE_SIZE > FLASH_APP_END)
+            if (Verify_Page_Count >= (FLASH_APP_END - FLASH_Base) / FLASH_PAGE_SIZE)
             {
                 s = ERR_RANGE;
                 break;
             }
-            for (i = 0; i < Lenth; i++)
+            for (i = 0; i < FLASH_PAGE_SIZE; i++)
             {
-                if (isp_cmd_t->UART.data[i] != *(u8 *)(Verify_addr + i))
+                if (Rx.bytes[4 + i] != *(u8 *)(FLASH_Base + ((u32)Verify_Page_Count << 6) + i))
                 {
                     s = ERR_VERIFY;
                     break;
@@ -147,7 +131,7 @@ u8 RecData_Deal(void)
              * the same block. */
             if (s == ERR_SUCCESS)
             {
-                Verify_addr += Lenth;
+                ++Verify_Page_Count;
             }
             break;
 
@@ -156,15 +140,13 @@ u8 RecData_Deal(void)
              * Reply ACK (status = ERR_SUCCESS), then main() waits >=100 ms
              * and resets into the application. */
             Session_Reset();
+            Session_Id = 0;
             End_Flag = 1;
             break;
 
         case CMD_IAP_READ:
             /* Payload = target address, u32 little-endian. */
-            a = (u32)isp_cmd_t->UART.data[0]
-              | ((u32)isp_cmd_t->UART.data[1] << 8)
-              | ((u32)isp_cmd_t->UART.data[2] << 16)
-              | ((u32)isp_cmd_t->UART.data[3] << 24);
+            a = Rx.words[0];
             /* Read-only window: the whole user flash (incl. WL_FLASH),
              * 64-B aligned window — data replaces the request payload. */
             if ((a < FLASH_Base) || (a > FLASH_USER_END - FLASH_PAGE_SIZE))
@@ -174,9 +156,18 @@ u8 RecData_Deal(void)
             }
             for (i = 0; i < FLASH_PAGE_SIZE; i++)
             {
-                isp_cmd_t->UART.data[i] = *(u8 *)(a + i);
+                Rx.bytes[i] = *(u8 *)(a + i);
             }
             s = ERR_Read_Ok;
+            break;
+
+        case CMD_IAP_PROGRESS:
+            /* A progress query only reports RAM state and never reads Flash. */
+            Rx.words[1] = Session_Id;
+            Rx.bytes[8] = Prom_Page_Count;
+            Rx.bytes[9] = Verify_Page_Count;
+            memset(&Rx.bytes[10], 0, FLASH_PAGE_SIZE - 10);
+            s = ERR_Progress_Ok;
             break;
 
         default:
@@ -245,6 +236,26 @@ void UART1_SendData(u8 data)
     USART_SendData(USART1, data);
 }
 
+/** @brief Send a 64-byte READ or GET_PROGRESS response frame. */
+static void UART1_SendDataResponse(u8 cmd)
+{
+    u8 i;
+    u16 checksum = cmd;
+
+    for (i = 0; i < FLASH_PAGE_SIZE; ++i)
+        checksum += Rx.bytes[i];
+
+    UART1_SendData(Uart_Sync_Head1);
+    UART1_SendData(Uart_Sync_Head2);
+    UART1_SendData(cmd);
+    UART1_SendData(0x00);
+    UART1_SendMultiyData(Rx.bytes, FLASH_PAGE_SIZE);
+    UART1_SendData((u8)checksum);
+    UART1_SendData((u8)(checksum >> 8));
+    UART1_SendData(Uart_Sync_Head2);
+    UART1_SendData(Uart_Sync_Head1);
+}
+
 /** @brief Receive a byte, or -1 on timeout. One deadline covers the whole frame. */
 static int16_t Uart1_Rx(u32 start)
 {
@@ -269,23 +280,22 @@ u8 UART_Rx_Deal(u8 probe_only)
     int16_t cmd = Uart1_Rx(start);
     int16_t len = Uart1_Rx(start);
     if (len < 0 || len > USBD_DATA_SIZE || cmd < 0 ||
-        (cmd == CMD_IAP_READ && len != 4) ||
+        (cmd == CMD_IAP_PROM && len != FLASH_PAGE_SIZE) ||
+        (cmd == CMD_IAP_VERIFY && len != FLASH_PAGE_SIZE) ||
+        ((cmd == CMD_IAP_READ || cmd == CMD_IAP_PROGRESS) && len != 4) ||
         (probe_only && cmd != CMD_IAP_READ))
         return 0;
 
-    isp_cmd_t->UART.Cmd = (u8)cmd;
-    isp_cmd_t->UART.Len = (u8)len;
     u16 checksum = (u16)(cmd + len);
 
-    /* ERASE and VERIFY have a checksummed address stub before the payload. */
+    /* ERASE and VERIFY carry a checksummed four-byte stub. */
     u8 stub = (cmd == CMD_IAP_ERASE || cmd == CMD_IAP_VERIFY) ? 4 : 0;
     for (i = 0; i < stub + len; ++i)
     {
         int16_t byte = Uart1_Rx(start);
         if (byte < 0)
             return 0;
-        if (i >= stub)
-            isp_cmd_t->UART.data[i - stub] = (u8)byte;
+        Rx.bytes[i] = (u8)byte;
         checksum += (u8)byte;
     }
 
@@ -295,26 +305,11 @@ u8 UART_Rx_Deal(u8 probe_only)
         Uart1_Rx(start) != Uart_Sync_Head1)
         return 0;
 
-    s = RecData_Deal();
+    s = RecData_Deal((u8)cmd);
 
-    if (s == ERR_Read_Ok)
+    if (s == ERR_Read_Ok || s == ERR_Progress_Ok)
     {
-        /* READ response: AA 55 84 00 <Data[64]> CKL CKH 55 AA
-         * CK = (0x84 + 0x00 + sum(Data)) mod 0x10000, little-endian. */
-        u16 ck = CMD_IAP_READ;
-        for (i = 0; i < FLASH_PAGE_SIZE; i++)
-        {
-            ck += isp_cmd_t->UART.data[i];
-        }
-        UART1_SendData(Uart_Sync_Head1);
-        UART1_SendData(Uart_Sync_Head2);
-        UART1_SendData(CMD_IAP_READ);
-        UART1_SendData(0x00);
-        UART1_SendMultiyData((u8 *)&isp_cmd_t->UART.data[0], FLASH_PAGE_SIZE);
-        UART1_SendData((u8)(ck & 0xFF));
-        UART1_SendData((u8)(ck >> 8));
-        UART1_SendData(Uart_Sync_Head2);
-        UART1_SendData(Uart_Sync_Head1);
+        UART1_SendDataResponse((u8)cmd);
         return 1;
     }
 
