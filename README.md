@@ -1,5 +1,7 @@
 # Proteus32 UART IAP Bootloader (CH32V003, Protocol Rev 2)
 
+Для разработки через Codex доступен локальный Skill `$orchestrator`: [модели, параметры и примеры](.agents/skills/orchestrator/references/models.md). [Полный промпт установки в другой проект](docs/orchestrator-install-prompt.md).
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![MCU](https://img.shields.io/badge/MCU-CH32V003F4U6-blue)
 ![Protocol](https://img.shields.io/badge/Protocol-Rev%202%20(WL__FLASH--safe)-success)
